@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "buildup_fx_free"
-version = "1.2.0"
+version = "1.2.1"
 name = "Build-Up FX Free"
 tagline = "Three free animated effects for any product"
 maintainer = "Polyember"
@@ -9,7 +9,7 @@ type = "add-on"
 
 tags = ["Animation", "Geometry Nodes"]
 
-blender_version_min = "5.0.0"
+blender_version_min = "4.2.0"
 
 license = ["SPDX:GPL-3.0-or-later"]
 

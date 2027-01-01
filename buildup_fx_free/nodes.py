@@ -11,6 +11,15 @@ PINS = 6       # materials per object that can keep their textures in place
 PIN_SOCKETS = ("Keep Textures", "Texture Middle", "Texture Size") + tuple(f"Texture {w} {k + 1}" for k in range(PINS) for w in ("Slot", "Material"))
 
 
+
+def has(kind):
+    """Does this Blender have this node? 4.2 lacks a few that came with later versions."""
+    return hasattr(bpy.types, kind)
+
+
+OLD_NAMES = {"Factor": "Fac", "Mesh": "Geometry"}     # names of sockets in Blender 4
+
+
 class Builder:
     def __init__(self, tree):
         self.tree = tree
@@ -28,9 +37,10 @@ class Builder:
     def _live(sockets, key):
         if isinstance(key, int):
             return sockets[key]
-        for s in sockets:
-            if s.name == key and s.enabled:
-                return s
+        for name in (key, OLD_NAMES.get(key)):
+            for s in sockets:
+                if s.name == name and s.enabled:
+                    return s
         raise KeyError(key)
 
     def inp(self, node, key):
@@ -203,6 +213,10 @@ class Builder:
         snap = self.node("ShaderNodeVectorMath", operation="SNAP")
         self.put(snap, 0, self.vadd(center, (0.5e-4, 0.5e-4, 0.5e-4)))
         self.put(snap, 1, (1e-4, 1e-4, 1e-4))
+        if not has("FunctionNodeHashValue"):
+            h = self.node("ShaderNodeTexWhiteNoise", noise_dimensions="3D")
+            self.put(h, "Vector", self.vscale(snap.outputs[0], 1000.0))
+            return self.math("FLOOR", self.mul(self.out(h, "Value"), 8388607.0))
         h = self.node("FunctionNodeHashValue", data_type="VECTOR")
         self.put(h, "Value", snap.outputs[0])
         return self.out(h, "Hash")
@@ -621,10 +635,14 @@ def build_grow():
     # one piece product, details included (eyes, a cap), grows as one from one base point, so
     # nothing ever moves against anything else
     isl = b.island()
-    mm = b.node("GeometryNodeFieldMinAndMax", data_type="FLOAT", domain="POINT")
-    b.put(mm, "Value", h)
-    b.put(mm, "Group ID", isl)
-    base = b.compare("LESS_EQUAL", b.out(mm, "Min"), b.add(lo, b.mul(span, 0.05)))
+    foot = b.add(lo, b.mul(span, 0.05))
+    if has("GeometryNodeFieldMinAndMax"):
+        mm = b.node("GeometryNodeFieldMinAndMax", data_type="FLOAT", domain="POINT")
+        b.put(mm, "Value", h)
+        b.put(mm, "Group ID", isl)
+        base = b.compare("LESS_EQUAL", b.out(mm, "Min"), foot)
+    else:
+        base = b.compare("GREATER_THAN", b.accumulate_total("FLOAT", b.compare("LESS_EQUAL", h, foot), isl), 0.5)
     mx = b.node("GeometryNodeAttributeStatistic", data_type="FLOAT", domain="POINT")
     b.put(mx, "Geometry", e.geo)
     b.put(mx, "Attribute", b.switch("FLOAT", base, -1.0, isl))
@@ -635,12 +653,17 @@ def build_grow():
     # measures that on the real shape); touching pieces (a pile of lemon wedges) are one product
     multi = b.bool_and(b.compare("GREATER_THAN", b.out(mx, "Max"), b.out(mn, "Min")), e.g("Parts Apart"))
     gid = b.switch("FLOAT", multi, 0.0, b.add(isl, 1.0))
-    avg = b.node("GeometryNodeFieldAverage", data_type="FLOAT_VECTOR", domain="POINT")
-    b.put(avg, "Value", b.vsub(wpos, b.vscale(d, h)))
-    b.put(avg, "Group ID", b.switch("FLOAT", base, -1.0, gid))
+    side, own = b.vsub(wpos, b.vscale(d, h)), b.switch("FLOAT", base, -1.0, gid)
+    if has("GeometryNodeFieldAverage"):
+        avg = b.node("GeometryNodeFieldAverage", data_type="FLOAT_VECTOR", domain="POINT")
+        b.put(avg, "Value", side)
+        b.put(avg, "Group ID", own)
+        mean = b.out(avg, "Mean")
+    else:
+        mean = b.vscale(b.accumulate_total("FLOAT_VECTOR", side, own), b.div(1.0, b.accumulate_total("FLOAT", 1.0, own)))
     # the base point is found in the world and handed back in object space: a uniform scale
     # about it is the same in both
-    cen_f = b.xpoint(b.vadd(b.out(avg, "Mean"), b.vscale(d, lo)), minv)
+    cen_f = b.xpoint(b.vadd(mean, b.vscale(d, lo)), minv)
     geo_c, cen_a = b.capture(e.geo, "VECTOR", cen_f, "gp")
     m2p = b.node("GeometryNodeMeshToPoints", mode="VERTICES")
     b.put(m2p, "Mesh", geo_c)

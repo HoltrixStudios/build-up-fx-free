@@ -5,7 +5,7 @@ materials stay as they are, and a change to them is taken over."""
 import bpy
 from bpy.app.handlers import persistent
 
-from . import breaker, nodes
+from . import breaker, breaks, nodes
 
 OF = "bufx_copy_of"
 _waiting = False
@@ -40,7 +40,7 @@ def _mods(obj):
 def pin(obj):
     """Tell the effects on this object which materials to swap, and where the product's texture box is."""
     from . import get_input, set_input
-    if obj.type != "MESH" or obj.get("bufx_break") or obj.get("bufx_generated"):
+    if obj.type != "MESH" or breaks.kind_of(obj) or obj.get("bufx_generated"):
         return
     todo = [(i, m) for i, m in enumerate(_slots(obj)) if _needs(m)][:nodes.PINS]
     me = obj.data
@@ -85,7 +85,7 @@ def refresh():
             old.user_remap(_fresh(m))
             bpy.data.materials.remove(old)
     for o in bpy.data.objects:
-        if o.type == "MESH" and _mods(o) and not o.get("bufx_break") and _stale(o):
+        if o.type == "MESH" and _mods(o) and not breaks.kind_of(o) and _stale(o):
             pin(o)
     return None
 

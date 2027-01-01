@@ -15,7 +15,19 @@ MOD_FLOAT = "Build-Up FX Float"
 TAG = "bufx_break_id"          # on every object of one burst, value = name of its motion helper
 KEY = "DETONATION"
 PLAY = {"hit_frame": "Hit Frame", "speed": "Speed", "slow": "Slow Motion", "hold": "Slow Length", "vanish": "Disappear", "reverse": "Reverse"}
+KIND = "bufx_kind"             # which effect a motion helper belongs to
 _busy = False
+
+
+def kind_of(o):
+    k = o.get(KIND) or o.get("bufx_break")      # the second name: files from before
+    return k if isinstance(k, str) else None
+
+
+def set_kind(o, key):
+    o[KIND] = key
+    if bpy.app.version >= (5, 0, 0):      # in Blender 4 that is the place of the settings
+        o["bufx_break"] = key
 _wait = {}
 
 
@@ -164,12 +176,28 @@ def _liquid(e, broken, attr, motion, s0, pace, m, minv, calm, early):
     b.put(n, "Band Width", 9)
     # wider, rounded, back again: what was close stays joined, in sheets just after the hit, by necks later
     web = b.mul(early, 4.0)
-    grid = step("GeometryNodeSDFGridOffset", n.outputs[0], Distance=b.mul(grain, b.add(2.6, web)))
-    grid = step("GeometryNodeSDFGridMean", grid, Width=1, Iterations=3)
-    grid = step("GeometryNodeSDFGridOffset", grid, Distance=b.mul(grain, b.sub(b.sub(-2.0, b.mul(calm, 1.0)), web)))
+    wider, back = b.mul(grain, b.add(2.6, web)), b.mul(grain, b.sub(b.sub(-2.0, b.mul(calm, 1.0)), web))
     out = b.node("GeometryNodeGridToMesh")
-    b.put(out, 0, grid)
-    b.put(out, "Threshold", 0.0)
+    if nmod.has("GeometryNodeSDFGridOffset"):
+        grid = step("GeometryNodeSDFGridOffset", n.outputs[0], Distance=wider)
+        grid = step("GeometryNodeSDFGridMean", grid, Width=1, Iterations=3)
+        grid = step("GeometryNodeSDFGridOffset", grid, Distance=back)
+        b.put(out, 0, grid)
+        b.put(out, "Threshold", 0.0)
+    else:
+        # Blender 4: the surface at that distance, rounded as a mesh, and the same way back
+        far = b.node("GeometryNodeGridToMesh")
+        b.put(far, 0, n.outputs[0])
+        b.put(far, "Threshold", wider)
+        even = b.node("GeometryNodeBlurAttribute", data_type="FLOAT_VECTOR")
+        b.put(even, "Value", b.position())
+        b.put(even, "Iterations", 3)
+        again = b.node("GeometryNodeMeshToSDFGrid")
+        b.put(again, "Mesh", b.set_position(far.outputs[0], position=b.out(even, "Value")))
+        b.put(again, "Voxel Size", grain)
+        b.put(again, "Band Width", 9)
+        b.put(out, 0, again.outputs[0])
+        b.put(out, "Threshold", back)
     smooth = b.node("GeometryNodeSetShadeSmooth", domain="FACE")
     b.put(smooth, 0, out.outputs[0])
     b.put(smooth, "Shade Smooth", True)
@@ -245,7 +273,7 @@ def _tick():
         if _wait[name] <= 0:
             del _wait[name]
             h = bpy.data.objects.get(name)
-            if h is not None and h.get("bufx_break"):
+            if h is not None and kind_of(h):
                 try:
                     rebuild(bpy.context, h)
                 except Exception as ex:      # a timer has nobody to report to
@@ -302,7 +330,7 @@ def helper_of(obj):
     if obj is None:
         return None
     h = bpy.data.objects.get(obj.get(TAG, ""))
-    return h if h is not None and h.get("bufx_break") else None
+    return h if h is not None and kind_of(h) else None
 
 
 def members(helper):
@@ -553,7 +581,7 @@ def apply(context, objs, st, start):
         # the settings live on the helper that holds the motion
         helper = bpy.data.objects.new("BUFX Break", bpy.data.meshes.new("BUFX Break"))
         helper["bufx_generated"] = "motion"
-        helper["bufx_break"] = KEY
+        set_kind(helper, KEY)
         helper["bufx_start"] = start
         helper[TAG] = helper.name
         _hide(helper, context)

@@ -606,12 +606,18 @@ def make_cells(seeds, lo, hi, rough, seed):
     return cells, flats
 
 
+
+# Blender 4.2 to 4.4 have no Manifold solver. Fast gives the same pieces, Exact is for what it cannot do
+SOLVERS = ("MANIFOLD",) if "MANIFOLD" in bpy.types.BooleanModifier.bl_rna.properties["solver"].enum_items else ("FAST", "EXACT")
+
+
 class Cutter:
     """Cuts closed meshes with closed cells in a scene of its own. Many cuts run side by side: Blender works
     on several objects at once, one after the other would take minutes on a detailed product."""
     LANES = 16
 
-    def __init__(self, inner_mat):
+    def __init__(self, inner_mat, solver=SOLVERS[0]):
+        self.inner_mat, self.solver = inner_mat, solver
         self.scene = bpy.data.scenes.new("BUFX cut")
         self.empty = bpy.data.meshes.new("bufx_empty")
         self.lanes = []
@@ -622,7 +628,7 @@ class Cutter:
             self.scene.collection.objects.link(cell)
             self.scene.collection.objects.link(obj)
             mod = obj.modifiers.new("b", "BOOLEAN")
-            mod.object, mod.solver, mod.material_mode, mod.operation = cell, "MANIFOLD", "TRANSFER", "INTERSECT"
+            mod.object, mod.solver, mod.material_mode, mod.operation = cell, solver, "TRANSFER", "INTERSECT"
             mod.show_viewport = False    # Blender 5.0 crashes on a cut where both meshes are empty
             self.lanes.append((obj, cell))
         self.skin = bpy.data.objects.new("bufx_skin", self.empty)
@@ -721,10 +727,29 @@ class Cutter:
                 obj.modifiers["b"].show_viewport = False
             self.dg.update()
             out += [self._get(obj) for obj, _c in self.lanes[:len(batch)]]
+            if self.solver == "FAST":
+                for m in out[-len(batch):]:
+                    self._inner_slot(m)
         for obj, _c in self.lanes:
             obj.data = self.empty
             obj.modifiers["b"].show_viewport = False
         return out
+
+    def _inner_slot(self, me):
+        """This solver does not hand on the material of the cell."""
+        at = me.attributes.get(INNER_ATTR)
+        if at is None or not len(me.polygons):
+            return
+        val = [0.0] * len(me.polygons)
+        at.data.foreach_get("value", val)
+        idx = [0] * len(me.polygons)
+        me.polygons.foreach_get("material_index", idx)
+        if not me.materials:
+            me.materials.append(None)
+        if self.inner_mat is not None and self.inner_mat.name not in me.materials:
+            me.materials.append(self.inner_mat)
+        k = me.materials.find(self.inner_mat.name) if self.inner_mat is not None else 0
+        me.polygons.foreach_set("material_index", [k if v > 0.5 else i for v, i in zip(val, idx)])
 
     def close(self):
         ds = [c.data for _o, c in self.lanes] + [self.empty]
@@ -763,6 +788,50 @@ def _plane_cut(me, planes):
     bm.to_mesh(out)
     bm.free()
     return out
+
+
+
+def _pieces(cutter, me, cells, hits):
+    got, vol = [], 0.0
+    for i, r in zip(hits, cutter.cut(me, [cells[i] for i in hits])):
+        b = bmesh.new()
+        b.from_mesh(r)
+        vol += b.calc_volume() if b.faces else 0.0
+        got.append((i, b, r.materials[:]))
+        bpy.data.meshes.remove(r)
+    return got, vol
+
+
+def _agreed(cutter, me, cells, hits, first, inner_mat, diag, volume):
+    """Blender 4: now and then a single Fast cut goes wrong, the piece is far too big or missing. Exact never gives a wrong
+    piece, but leaves some out. So a piece is the one of Exact where it has one, and the Fast one where it has not. If all
+    pieces together still do not fill the product, Fast tries again with the product moved by a hair."""
+    def size(b):
+        return b.calc_volume() if b.faces else 0.0
+
+    speck = volume * 2e-5
+    got = list(first)
+    for solver, k in (("EXACT", 0.0), ("FAST", 1.0), ("FAST", -7.0), ("FAST", 19.0)):
+        near = me.copy()
+        near.transform(Matrix.Translation(Vector((0.61, 0.47, -0.64)) * (diag * 1e-5 * k)))
+        other = Cutter(inner_mat, solver) if solver != cutter.solver else cutter
+        try:
+            new = _pieces(other, near, cells, hits)[0]
+        finally:
+            if other is not cutter:
+                other.close()
+            bpy.data.meshes.remove(near)
+        off = sum(size(b) for _i, b, _m in got) - volume
+        for n in range(len(got)):
+            a, c = size(got[n][1]), size(new[n][1])
+            if (c > speck and abs(a - c) > 0.01 * c) if solver == "EXACT" else abs(off + c - a) < abs(off) - speck:
+                got[n], new[n] = new[n], got[n]
+                off += c - a
+        for _i, b, _m in new:
+            b.free()
+        if abs(off) <= volume * 0.001:
+            break
+    return got, volume + off
 
 
 def cut_parts(parts, cells, flats, inner_mat, diag, thick):
@@ -805,13 +874,9 @@ def cut_parts(parts, cells, flats, inner_mat, diag, thick):
                     mids = [sum((v.co for v in q.verts), Vector()) / len(q.verts) for q in cells]
                 out.append((min(range(len(cells)), key=lambda i: (mids[i] - c).length), b, ms))
                 continue
-            got, vol = [], 0.0
-            for i, r in zip(hits, cutter.cut(me, [cells[i] for i in hits])):
-                b = bmesh.new()
-                b.from_mesh(r)
-                vol += b.calc_volume() if b.faces else 0.0
-                got.append((i, b, r.materials[:]))
-                bpy.data.meshes.remove(r)
+            got, vol = _pieces(cutter, me, cells, hits)
+            if cutter.solver == "FAST" and abs(vol - volume) > volume * 0.001:
+                got, vol = _agreed(cutter, me, cells, hits, got, inner_mat, diag, volume)
             if volume <= 0.0 or abs(vol - volume) > volume * 0.02:
                 for _i, b, _m in got:
                     b.free()
@@ -1264,6 +1329,32 @@ def pin_materials(me, obj):
     me.polygons.foreach_set("material_index", out)
 
 
+
+SHADE_ATTR = "bufx_shade"
+
+
+def _hand_over(me):
+    """Blender 4.2: how this mesh is shaded, on every corner, for the tree."""
+    import numpy as np
+    v = np.empty(len(me.loops) * 3, np.float32)
+    me.corner_normals.foreach_get("vector", v)
+    a = me.attributes.get(SHADE_ATTR) or me.attributes.new(SHADE_ATTR, "FLOAT_VECTOR", "CORNER")
+    a.data.foreach_set("vector", v)
+
+
+def _keep_shading(me):
+    """Blender 4.2: the directions the tree worked out become the normals of the mesh."""
+    a = me.attributes.get(SHADE_ATTR)
+    if a is None:
+        return
+    import numpy as np
+    v = np.empty(len(me.loops) * 3, np.float32)
+    a.data.foreach_get("vector", v)
+    me.attributes.remove(a)
+    me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))
+    me.normals_split_custom_set(v.reshape(-1, 3))
+
+
 def _normal_tree():
     """Puts the shading of the untouched product back on the outer faces, so nothing shows until it breaks."""
     from . import nodes
@@ -1286,17 +1377,36 @@ def _normal_tree():
     at = b.vadd(b.vscale(b.out(corner, "Value"), 0.97), b.vscale(b.out(face, "Value"), 0.03))
     s = b.node("GeometryNodeSampleNearestSurface", data_type="FLOAT_VECTOR")
     b.put(s, "Mesh", b.out(oi, "Geometry"))
-    b.put(s, "Value", b.out(b.node("GeometryNodeInputNormal"), "Normal"))
+    if nodes.has("GeometryNodeSetMeshNormal"):
+        shown = b.out(b.node("GeometryNodeInputNormal"), "Normal")
+    else:       # the Normal node is flat on corners there: _hand_over wrote down how both meshes are shaded
+        shown = b.node("GeometryNodeInputNamedAttribute", data_type="FLOAT_VECTOR")
+        b.put(shown, "Name", SHADE_ATTR)
+        shown = b.out(shown, "Attribute")
+    b.put(s, "Value", shown)
     b.put(s, "Sample Position", at)
-    own = b.out(b.node("GeometryNodeInputNormal"), "True Normal")
+    own = b.node("GeometryNodeInputNormal")
+    if "True Normal" in own.outputs:
+        own = b.out(own, "True Normal")
+    else:
+        flat = b.node("GeometryNodeFieldOnDomain", data_type="FLOAT_VECTOR", domain="FACE")
+        b.put(flat, "Value", own.outputs[0])
+        own = flat.outputs[0]
     want = b.normalize(b.out(s, "Value"))
     inner = b.node("GeometryNodeInputNamedAttribute", data_type="FLOAT")
     b.put(inner, "Name", INNER_ATTR)
     outer = b.bool_and(b.lt(b.out(inner, "Attribute"), 0.5), b.compare("GREATER_THAN", b.dot(own, want), 0.35))
-    n = b.node("GeometryNodeSetMeshNormal", mode="TANGENT_SPACE", domain="CORNER")
-    b.put(n, "Mesh", gin.outputs["Geometry"])
     drop = b.compare("GREATER_THAN", b.out(inner, "Attribute"), 1.5)
-    b.put(n, "Custom Normal", b.switch("VECTOR", drop, b.switch("VECTOR", outer, own, want), b.out(b.node("GeometryNodeInputNormal"), "Normal")))
+    shade = b.switch("VECTOR", drop, b.switch("VECTOR", outer, own, want), shown)
+    if nodes.has("GeometryNodeSetMeshNormal"):
+        n = b.node("GeometryNodeSetMeshNormal", mode="TANGENT_SPACE", domain="CORNER")
+        b.put(n, "Mesh", gin.outputs["Geometry"])
+        b.put(n, "Custom Normal", shade)
+    else:       # handed on, join_pieces puts it on the mesh
+        n = b.node("GeometryNodeStoreNamedAttribute", data_type="FLOAT_VECTOR", domain="CORNER")
+        b.put(n, "Geometry", gin.outputs["Geometry"])
+        b.put(n, "Name", SHADE_ATTR)
+        b.put(n, "Value", shade)
     t.links.new(n.outputs[0], gout.inputs[0])
     return t
 
@@ -1348,6 +1458,11 @@ def join_pieces(pieces, source, name):
         me.materials.append(m)
     # shading, in a scene of its own
     sc = bpy.data.scenes.new("BUFX shade")
+    old = not nodes.has("GeometryNodeSetMeshNormal")
+    if old:
+        source = source.copy()
+        _hand_over(source)
+        _hand_over(me)
     so = bpy.data.objects.new("bufx_src", source)
     ob = bpy.data.objects.new("bufx_dst", me)
     sc.collection.objects.link(so)
@@ -1360,10 +1475,13 @@ def join_pieces(pieces, source, name):
     dg = sc.view_layers[0].depsgraph
     dg.update()
     res = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
+    _keep_shading(res)
     bpy.data.objects.remove(ob)
     bpy.data.objects.remove(so)
     bpy.data.scenes.remove(sc)
     bpy.data.meshes.remove(me)
+    if old:
+        bpy.data.meshes.remove(source)
     res.name = name
     return res
 

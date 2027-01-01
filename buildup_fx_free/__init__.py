@@ -14,7 +14,7 @@ from . import breaks, pins, speed, ui_previews
 MOD_NAME = "Build-Up FX"
 FLOAT_MOD_NAME = "Build-Up FX Float"
 MOD_FLOAT_NAMES = (MOD_NAME, FLOAT_MOD_NAME)
-STORE_URL = "https://polyember.com/buildup-fx/"
+STORE_URL = "https://polyember.com/buildup-fx/?s=addon-buildup_fx_free-site"
 # sliders shown first; everything else is under More
 MAIN = {"POP_IN": ("Spring", "Stagger", "Bounces"), "GROW": ("Direction",)}
 KEPT_MAIN = ("speed", "hit_frame", "slow", "count", "force")
@@ -650,7 +650,7 @@ def _from_full(obj):
     """This object wears an effect only the full version can change or take off."""
     helper = breaks.helper_of(obj)
     if helper is not None:
-        return helper["bufx_break"] != breaks.KEY
+        return breaks.kind_of(helper) != breaks.KEY
     mod = obj.modifiers.get(MOD_NAME)
     return "bufx_from_whole" in obj or mod is not None and _effect_key(mod) is None
 
