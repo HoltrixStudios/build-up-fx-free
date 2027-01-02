@@ -20,7 +20,7 @@ The sliders of an effect show up after you apply it, so you can change them whil
 
 ## How to use it
 
-1. Download `buildup_fx_free-1.2.1.zip` from the [Releases page](https://github.com/HoltrixStudios/build-up-fx-free/releases/latest).
+1. Download `buildup_fx_free-1.2.2.zip` from the [Releases page](https://github.com/HoltrixStudios/build-up-fx-free/releases/latest).
 2. In Blender, open Edit, Preferences, Add-ons and choose Install from Disk. Pick the zip.
 3. Press N in the 3D view and open the Build-Up FX Free tab.
 4. Select your model, pick an effect and press Apply.

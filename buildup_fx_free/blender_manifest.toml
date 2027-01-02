@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "buildup_fx_free"
-version = "1.2.1"
+version = "1.2.2"
 name = "Build-Up FX Free"
 tagline = "Three free animated effects for any product"
 maintainer = "Polyember"

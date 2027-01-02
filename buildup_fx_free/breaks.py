@@ -1,9 +1,11 @@
 # Detonation. breaker.py makes the pieces and their real motion once, a small node tree plays them.
 # The product itself is never changed: Remove takes one modifier away and it is as before.
 import random
+import time
 
 import bmesh
 import bpy
+from bpy.app.handlers import persistent
 from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, PointerProperty
 from mathutils import Quaternion, Vector, noise
 
@@ -259,12 +261,86 @@ def _remake(self, context):
 def wait_for(helper):
     if bpy.app.background:
         return
-    _wait[helper.name] = 3
     if not bpy.app.timers.is_registered(_tick):
+        _wait.clear()      # opening a file ends the timer: what waited then is not in this one
         bpy.app.timers.register(_tick, first_interval=0.15)
+    _wait[helper.name] = 3
+    helper[HALF] = True
+
+
+HALF = "bufx_wait"      # on the helper: a setting has moved, its pieces are not made anew yet
+_step = {"back": True, "busy": False, "at": 0.0}
+
+
+def _window():
+    return bpy.context.window or next(iter(bpy.context.window_manager.windows), None)
+
+
+def note():
+    """An undo step for what a timer has made. Without it Blender steps back to meshes that are gone."""
+    w = _window()
+    if w is not None and not bpy.app.background:
+        with bpy.context.temp_override(window=w):
+            bpy.ops.ed.undo_push(message="Build-Up FX")
+
+
+def _halves():
+    return [o for o in bpy.data.objects if o.get(HALF)]
+
+
+def _go_on():
+    """Undo and redo never stop between a setting and its pieces: one step more the same way."""
+    _step["busy"] = True
+    try:
+        w, n = _window(), 0
+        while w is not None and _halves() and n < 50:
+            n += 1
+            with bpy.context.temp_override(window=w):
+                try:
+                    if (bpy.ops.ed.undo if _step["back"] else bpy.ops.ed.redo)() != {"FINISHED"}:
+                        break
+                except RuntimeError:      # there is no step that way
+                    break
+            w = _window()
+    finally:
+        _step["busy"], _step["at"] = False, time.time()
+    _wait.clear()
+    for h in _halves():
+        wait_for(h)
+    return None
+
+
+def _stepped(back):
+    _step["at"] = time.time()
+    if _step["busy"] or bpy.app.background:
+        return
+    _wait.clear()      # nothing may still be waiting to change what this step brought back
+    if _halves() and not bpy.app.timers.is_registered(_go_on):
+        _step["back"] = back
+        bpy.app.timers.register(_go_on, first_interval=0.0)
+
+
+@persistent
+def _undone(*_):
+    _stepped(True)
+
+
+@persistent
+def _redone(*_):
+    _stepped(False)
+
+
+@persistent
+def _opened(*_):
+    """Saved before the pieces were made anew: now they are."""
+    for h in _halves():
+        wait_for(h)
 
 
 def _tick():
+    if bpy.context.mode != "OBJECT":
+        return 0.3
+    made = False
     # never in the middle of a drag: the user is still holding something
     if any(op.bl_idname.startswith("TRANSFORM_OT") for w in bpy.context.window_manager.windows for op in w.modal_operators):
         return 0.15
@@ -274,10 +350,14 @@ def _tick():
             del _wait[name]
             h = bpy.data.objects.get(name)
             if h is not None and kind_of(h):
+                made = True
+                h.pop(HALF, None)
                 try:
                     rebuild(bpy.context, h)
                 except Exception as ex:      # a timer has nobody to report to
                     print("Build-Up FX:", ex)
+    if made:
+        note()
     return 0.15 if _wait else None
 
 
@@ -348,9 +428,45 @@ def _drop(o):
         bpy.data.meshes.remove(d)
 
 
+def _parts(helper):
+    return next((o for o in generated(helper) if o.get("bufx_generated") == "parts"), None)
+
+
+def set_product(helper, objs):
+    """Write down what the product is made of. Names can change, so a hidden empty points at every part too: a muted
+    constraint stays with its object under any name, a duplicate does not get it, and a deleted object is let go."""
+    helper["bufx_product"] = "\n".join(o.name for o in objs)
+    at = _parts(helper)
+    if at is None:
+        at = bpy.data.objects.new("BUFX Parts", None)
+        at["bufx_generated"] = "parts"
+        at[TAG] = helper.name
+        _hide(at, bpy.context)
+    at.constraints.clear()
+    for o in objs:
+        c = at.constraints.new("COPY_LOCATION")
+        c.mute = True
+        c.target = o
+
+
 def product_of(helper):
-    objs = [bpy.data.objects.get(n) for n in helper["bufx_product"].split("\n")]
-    return [o for o in objs if o is not None and o.get(TAG) == helper.name]
+    """The objects of the product, in the order of Apply. Where one has a new name by now, the notes take it over."""
+    from . import get_input
+    names = helper.get("bufx_product", "").split("\n")
+    at, ours = _parts(helper), members(helper)
+    objs = [c.target for c in at.constraints] if at is not None else [bpy.data.objects.get(n) for n in names]
+    objs = [o if o in ours else None for o in objs]
+    pieces = {q.get("bufx_for"): q for q in generated(helper) if q.get("bufx_generated") == "pieces"}
+    for i, (n, o) in enumerate(zip(names, objs)):
+        if o is None and n in pieces:      # deleted, or renamed in a file from before: the one that shows these pieces
+            objs[i] = next((x for x in ours if x not in objs and get_input(x.modifiers.get(MOD), "Pieces") == pieces[n]), None)
+    now = [o.name if o is not None else "" for o in objs]
+    if now != names:
+        for n, new in zip(names, now):
+            if n in pieces:
+                pieces[n]["bufx_for"] = new
+        helper["bufx_product"] = "\n".join(now)
+    return [o for o in objs if o is not None]
 
 
 def pieces_for(helper, obj):
@@ -412,6 +528,7 @@ def push(helper):
 def release(obj):
     """Take obj out of its break. The helpers go with the last object."""
     h = bpy.data.objects.get(obj.get(TAG, "")) if obj.get(TAG) else None
+    product = product_of(h) if h is not None else []
     if TAG in obj:
         del obj[TAG]
     if h is None:
@@ -420,7 +537,7 @@ def release(obj):
         if o.get("bufx_for") == obj.name:
             _drop(o)
     left = members(h)
-    if left and any(o.name in h.get("bufx_product", "").split("\n") for o in left):
+    if any(o in product for o in left):
         return
     # nothing of the product is left: a thrown object has nothing to hit any more
     for o in left:
@@ -586,7 +703,7 @@ def apply(context, objs, st, start):
         helper[TAG] = helper.name
         _hide(helper, context)
         copy_settings(st, helper.bufx_break)
-        helper["bufx_product"] = "\n".join(o.name for o in objs)
+        set_product(helper, objs)
         for o in objs:
             o[TAG] = helper.name
         helper["bufx_place"] = [c for r in objs[0].matrix_world for c in r]
@@ -613,6 +730,7 @@ def rebuild(context, helper):
     now = (scene.frame_current, scene.frame_subframe)
     f = helper.bufx_break.hit_frame
     product = product_of(helper)
+    set_product(helper, product)
     for o in members(helper):
         if o not in product:
             m = o.modifiers.get(MOD)
@@ -639,7 +757,7 @@ def _make(context, helper):
     """Cut, let it fly, store. Works at the hit frame, on the product as it is there."""
     from . import apply_effect, set_input
     st = helper.bufx_break
-    objs = [o for o in (bpy.data.objects.get(n) for n in helper["bufx_product"].split("\n")) if o is not None]
+    objs = product_of(helper)
     context.view_layer.update()
     rng = random.Random(st.seed * 977 + 5)
     pieces, n_bodies, sources, lo, hi, kinds, drops = breaker.crack(context, objs, (MOD, MOD_FLOAT), st.count, st.kind, None, st.seed, st.inside)
@@ -690,3 +808,20 @@ def _make(context, helper):
         set_input(mod, "Liquid Floor", floor if floor is not None else 0.0)
     push(helper)
     return f"{n} pieces"
+
+
+def register():
+    bpy.app.handlers.undo_post.append(_undone)
+    bpy.app.handlers.redo_post.append(_redone)
+    bpy.app.handlers.load_post.append(_opened)
+
+
+def unregister():
+    for at, f in ((bpy.app.handlers.undo_post, _undone), (bpy.app.handlers.redo_post, _redone), (bpy.app.handlers.load_post, _opened)):
+        if f in at:
+            at.remove(f)
+    if bpy.app.timers.is_registered(_go_on):
+        bpy.app.timers.unregister(_go_on)
+    _wait.clear()
+    if bpy.app.timers.is_registered(_tick):
+        bpy.app.timers.unregister(_tick)

@@ -918,9 +918,11 @@ def register():
     own_props()
     speed.register()
     pins.register()
+    breaks.register()
 
 
 def unregister():
+    breaks.unregister()
     pins.unregister()
     speed.unregister()
     if not full_on():      # else they are those of the full version

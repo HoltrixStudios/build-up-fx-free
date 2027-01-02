@@ -802,36 +802,79 @@ def _pieces(cutter, me, cells, hits):
     return got, vol
 
 
-def _agreed(cutter, me, cells, hits, first, inner_mat, diag, volume):
-    """Blender 4: now and then a single Fast cut goes wrong, the piece is far too big or missing. Exact never gives a wrong
-    piece, but leaves some out. So a piece is the one of Exact where it has one, and the Fast one where it has not. If all
-    pieces together still do not fill the product, Fast tries again with the product moved by a hair."""
+def _torn(bm):
+    return any(len(e.link_faces) % 2 for e in bm.edges)
+
+
+def _touching(cutter, on):
+    """Exact with or without its slow way for meshes that touch themselves"""
+    for o, _cell in cutter.lanes:
+        o.modifiers["b"].use_self = on
+
+
+def _clean(slow, cells):
+    """Cells whose uneven walls touch themselves, each made one clean solid. Exact leaves such a cell out."""
+    lo, hi = zip(*(_bounds([v.co for v in c.verts]) for c in cells))
+    lo, hi = Vector((min(p[k] for p in lo) for k in range(3))), Vector((max(p[k] for p in hi) for k in range(3)))
+    b = bmesh.new()
+    bmesh.ops.create_cube(b, size=1.0)
+    for v in b.verts:
+        v.co = (lo + hi) * 0.5 + v.co * ((hi - lo).length * 2.0)
+    box = bpy.data.meshes.new("bufx_box")
+    b.to_mesh(box)
+    b.free()
+    _touching(slow, True)
+    out = [b for _i, b, _m in _pieces(slow, box, cells, range(len(cells)))[0]]
+    _touching(slow, False)
+    bpy.data.meshes.remove(box)
+    for b in out:
+        bmesh.ops.triangulate(b, faces=b.faces[:])
+        for f in b.faces:
+            f.material_index = 0
+    return out
+
+
+def _agreed(me, cells, hits, first, inner_mat, volume):
+    """Blender 4: now and then a single Fast cut goes wrong, the piece is torn, far too big or missing. Exact does not,
+    but leaves out the cells that touch themselves. Those are cleaned and cut again, and if all pieces together still do not
+    fill the product, all those the two ways did not agree on. A torn piece counts as missing, its volume says nothing."""
     def size(b):
-        return b.calc_volume() if b.faces else 0.0
+        return b.calc_volume() if b.faces and not _torn(b) else 0.0
 
     speck = volume * 2e-5
-    got = list(first)
-    for solver, k in (("EXACT", 0.0), ("FAST", 1.0), ("FAST", -7.0), ("FAST", 19.0)):
-        near = me.copy()
-        near.transform(Matrix.Translation(Vector((0.61, 0.47, -0.64)) * (diag * 1e-5 * k)))
-        other = Cutter(inner_mat, solver) if solver != cutter.solver else cutter
-        try:
-            new = _pieces(other, near, cells, hits)[0]
-        finally:
-            if other is not cutter:
-                other.close()
-            bpy.data.meshes.remove(near)
-        off = sum(size(b) for _i, b, _m in got) - volume
-        for n in range(len(got)):
-            a, c = size(got[n][1]), size(new[n][1])
-            if (c > speck and abs(a - c) > 0.01 * c) if solver == "EXACT" else abs(off + c - a) < abs(off) - speck:
-                got[n], new[n] = new[n], got[n]
-                off += c - a
-        for _i, b, _m in new:
-            b.free()
-        if abs(off) <= volume * 0.001:
-            break
-    return got, volume + off
+    exact = Cutter(inner_mat, "EXACT")
+    try:
+        got = _pieces(exact, me, cells, hits)[0]
+        vol = [size(b) for _i, b, _m in got]
+        doubt = [n for n in range(len(got)) if abs(vol[n] - size(first[n][1])) > max(0.01 * vol[n], speck)]
+        empty = [n for n in range(len(got)) if vol[n] <= speck]
+        for todo in (empty, [n for n in doubt if n not in empty]):
+            if not todo or abs(sum(vol) - volume) <= volume * 0.001:
+                continue
+            clean = _clean(exact, [cells[hits[n]] for n in todo])
+            for n, (_i, b, m) in zip(todo, _pieces(exact, me, clean, range(len(clean)))[0]):
+                got[n][1].free()
+                got[n], vol[n] = (hits[n], b, m), size(b)
+            for b in clean:
+                b.free()
+        empty = [n for n in empty if vol[n] <= speck]
+        if empty and sum(vol) < volume * 0.999:      # left out again: the Fast one if it fills the gap, else the slow way, which is always right
+            if abs(sum(vol) + sum(size(first[n][1]) for n in empty) - volume) <= volume * 0.001:
+                new = [first[n] for n in empty]
+                for n in empty:
+                    first[n] = got[n]
+            else:
+                _touching(exact, True)
+                new = _pieces(exact, me, cells, [hits[n] for n in empty])[0]
+                for n in empty:
+                    got[n][1].free()
+            for n, piece in zip(empty, new):
+                got[n], vol[n] = piece, size(piece[1])
+    finally:
+        exact.close()
+    for _i, b, _m in first:
+        b.free()
+    return got, sum(vol)
 
 
 def cut_parts(parts, cells, flats, inner_mat, diag, thick):
@@ -875,9 +918,11 @@ def cut_parts(parts, cells, flats, inner_mat, diag, thick):
                 out.append((min(range(len(cells)), key=lambda i: (mids[i] - c).length), b, ms))
                 continue
             got, vol = _pieces(cutter, me, cells, hits)
-            if cutter.solver == "FAST" and abs(vol - volume) > volume * 0.001:
-                got, vol = _agreed(cutter, me, cells, hits, got, inner_mat, diag, volume)
-            if volume <= 0.0 or abs(vol - volume) > volume * 0.02:
+            off_by = 0.02
+            if cutter.solver == "FAST" and (abs(vol - volume) > volume * 0.001 or any(_torn(b) for _i, b, _m in got)):
+                got, vol = _agreed(me, cells, hits, got, inner_mat, volume)
+                off_by = 0.005
+            if volume <= 0.0 or abs(vol - volume) > volume * off_by:
                 for _i, b, _m in got:
                     b.free()
                 got = []
